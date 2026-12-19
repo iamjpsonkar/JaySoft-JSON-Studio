@@ -89,13 +89,15 @@
 
   // ------------------------------------------------------------------ prefs
   const prefs = {
-    theme: 'auto', mode: 'viewer', layout: 2, wrap: true, outline: false, keepDocs: false, weights: null, pair: ['a', 'b'], stageSplit: 0.42, syncScroll: false, indent: '2', outStyle: 'auto', sort: false, depth: 2, ctab: 'tree',
+    theme: 'auto', mode: 'viewer', layout: 1, layoutChosen: false, wrap: true, outline: false, keepDocs: false, weights: null, pair: ['a', 'b'], stageSplit: 0.42, syncScroll: false, indent: '2', outStyle: 'auto', sort: false, depth: 2, ctab: 'tree',
     panes: Object.fromEntries(SIDES.map((x) => [x, { view: 'raw', picked: false }])),
     cmp: { order: true, array: 'index', arrayKey: 'id', ignore: '', tol: 0, caseI: false, trim: false, missing: false, collapse: true },
   };
   function loadPrefs() {
+    let layoutChosen = false;
     try {
       const p = JSON.parse(localStorage.getItem(PREFS_KEY) || '{}');
+      layoutChosen = p.layoutChosen === true;
       Object.assign(prefs, p, {
         cmp: Object.assign(prefs.cmp, p.cmp || {}),
         panes: Object.fromEntries(SIDES.map((x) => [x, Object.assign(prefs.panes[x], (p.panes || {})[x])])),
@@ -112,8 +114,11 @@
     prefs.wrap = prefs.wrap !== false;
     prefs.outline = prefs.outline === true;
     prefs.keepDocs = prefs.keepDocs === true && !SHARED_ORIGIN;
-    prefs.layout = Number(prefs.layout) === 1 ? 1 : 2;
-    for (const side of SIDES) if (!VIEWS.includes(prefs.panes[side].view)) prefs.panes[side].view = 'raw';
+    prefs.layoutChosen = layoutChosen;
+    prefs.layout = prefs.layoutChosen && Number(prefs.layout) === 2 ? 2 : 1;
+    for (const side of SIDES) {
+      if (!VIEWS.includes(prefs.panes[side].view) || prefs.panes[side].picked !== true) prefs.panes[side].view = 'raw';
+    }
   }
   const savePrefs = () => {
     try { localStorage.setItem(PREFS_KEY, JSON.stringify(prefs)); } catch (err) { log('warn', 'prefs-save-failed', { error: String(err) }); }
@@ -380,19 +385,47 @@
   const HIGHLIGHT_MAX = 600000;
   const PREVIEW_MAX = 2000000;
   const TOKEN_RE = /("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')(\s*:)?|\b(?:true|false|null|True|False|None|undefined)\b|-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b|NaN|-?Infinity/g;
+  const HIGHLIGHT_SPECIAL_RE = /[{}\[\]()\n]/g;
   /** Colours tokens with spans built from text nodes (never innerHTML). Plain text beyond HIGHLIGHT_MAX. */
-  function highlightFragment(text) {
+  function highlightFragment(text, baseDepth = 0) {
     const frag = document.createDocumentFragment();
+    const stack = Array.from({ length: baseDepth }, () => '{');
+    const appendText = (part) => {
+      if (part) frag.append(part);
+    };
+    const appendPlain = (part) => {
+      HIGHLIGHT_SPECIAL_RE.lastIndex = 0;
+      let last = 0, token;
+      while ((token = HIGHLIGHT_SPECIAL_RE.exec(part))) {
+        appendText(part.slice(last, token.index));
+        const c = token[0];
+        if (c === '\n') {
+          frag.append(c);
+        } else if (c === '{' || c === '[' || c === '(') {
+          const depth = stack.length;
+          stack.push(c);
+          frag.append(h('span', { class: `bracket-depth-${depth % 6 + 1}`, text: c }));
+        } else {
+          const expected = c === '}' ? '{' : c === ']' ? '[' : '(';
+          const matches = stack[stack.length - 1] === expected;
+          const depth = matches ? stack.length - 1 : Math.max(0, stack.length - 1);
+          if (matches) stack.pop();
+          frag.append(h('span', { class: `bracket-depth-${depth % 6 + 1}`, text: c }));
+        }
+        last = HIGHLIGHT_SPECIAL_RE.lastIndex;
+      }
+      appendText(part.slice(last));
+    };
     let last = 0, m;
     TOKEN_RE.lastIndex = 0;
     while ((m = TOKEN_RE.exec(text))) {
-      if (m.index > last) frag.append(text.slice(last, m.index));
+      if (m.index > last) appendPlain(text.slice(last, m.index));
       const cls = m[1] ? (m[2] ? 'p-key' : 'p-str') : /^-?\d|Infinity|NaN/.test(m[0]) ? 'p-num' : 'p-kw';
       frag.append(h('span', { class: cls, text: m[1] || m[0] }));
-      if (m[2]) frag.append(m[2]);
+      if (m[2]) appendPlain(m[2]);
       last = TOKEN_RE.lastIndex;
     }
-    if (last < text.length) frag.append(text.slice(last));
+    if (last < text.length) appendPlain(text.slice(last));
     return frag;
   }
   function highlightInto(pre, text) {
@@ -472,6 +505,21 @@
     pre.replaceChildren(frag);
   }
 
+  function foldSummaryButton(info, line, range) {
+    const summary = JSS.folding.blockSummary(info.lines, line, range.end);
+    const unit = summary ? (summary.kind === 'key' ? 'key' : 'item') : 'line';
+    const remaining = summary ? Math.max(0, summary.count - 1) : 0;
+    const button = h('button', {
+      class: 'fold-summary', type: 'button', 'data-fold': String(line),
+      title: `Expand block starting on line ${line + 1}; ${summary ? plural(summary.count, unit) : plural(range.count, 'line')} total`,
+      'aria-label': `Expand block starting on line ${line + 1}`,
+    });
+    if (summary && summary.preview) button.append(h('span', { class: 'fold-summary-preview' }, highlightFragment(summary.preview, range.depth)));
+    else button.append(h('span', { class: 'fold-summary-preview', text: plural(range.count, 'line') }));
+    if (remaining) button.append(h('span', { class: 'fold-summary-count', text: `, +${plural(remaining, unit)}` }));
+    return button;
+  }
+
   /** Wraps `.editor` markup: a transparent textarea over coloured / find / bracket layers, plus a line-number gutter, all scrolled together. */
   class Editor {
     constructor(root, name) {
@@ -481,11 +529,14 @@
       this.findLayer = root.querySelector('.ed-find');
       this.brkLayer = root.querySelector('.ed-brk');
       this.gutter = root.querySelector('.ed-gutter');
+      this.foldGutter = root.querySelector('[data-fold-gutter]');
       this.layers = [this.hl, this.findLayer, this.brkLayer];
       this.text = null; this.lines = 0;
+      this.foldButtons = [];
       this.find = { open: false, matches: [], idx: -1, regex: false, cs: false };
       this.releaseTab = false;
       this.onCaret = null; // set by the pane: the caret or selection moved (status bar)
+      this.onText = null;
       this.wrap = false; this.rows = null; this.rowStart = null;
       this.probe = h('span', { class: 'ed-probe', 'aria-hidden': 'true', text: 'x'.repeat(50) });
       root.querySelector('.ed-main').append(this.probe);
@@ -500,6 +551,31 @@
       const top = this.ta.scrollTop, left = this.ta.scrollLeft;
       this.gutter.scrollTop = top;
       for (const l of this.layers) { l.scrollTop = top; l.scrollLeft = left; }
+      if (this.foldGutter) {
+        this.foldGutter.style.width = `${this.gutter.offsetWidth}px`;
+        for (const b of this.foldButtons) {
+          const row = this.rows ? this.rowStart[b.dataset.row - 1] : Number(b.dataset.row) - 1;
+          b.style.top = `${12 + row * LINE_H - top}px`;
+        }
+      }
+    }
+    setFoldRanges(ranges, enabled) {
+      if (!this.foldGutter) return;
+      this.foldButtons = [];
+      if (enabled) {
+        const frag = document.createDocumentFragment();
+        for (const [line, range] of ranges) {
+          const button = h('button', {
+            type: 'button', 'data-row': String(line + 1), 'data-raw-fold-line': String(line),
+            'aria-label': `Collapse the block starting on line ${line + 1}`,
+            title: `Collapse ${plural(range.count, 'line')}`, text: '▾',
+          });
+          this.foldButtons.push(button);
+          frag.append(button);
+        }
+        this.foldGutter.replaceChildren(frag);
+      } else this.foldGutter.replaceChildren();
+      this.sync();
     }
     /** Re-colour and renumber from the textarea value; a no-op when the text did not change. */
     refresh() {
@@ -507,6 +583,7 @@
       if (text === this.text) return;
       this.text = text;
       this.renumber();
+      if (this.onText) this.onText(text);
       const plain = text.length > EDITOR_HL_MAX;
       this.root.classList.toggle('plain', plain);
       if (plain) this.hl.replaceChildren(); else highlightInto(this.hl, text);
@@ -749,6 +826,7 @@
   const panes = {};
   let activePane = null;
   let maxSide = null; // pane filling the whole row, or null
+  let mobileFocus = null;
 
   class DocPane {
     constructor(side) {
@@ -763,6 +841,7 @@
       this.rawEd.onCaret = this.prevEd.onCaret = () => updateStatus();
       Object.assign(this, {
         fold: { on: false, folded: new Set(), text: null, info: null }, // the read-only Fold view of the Preview
+        rawFold: { enabled: true, folded: new Set(), text: null, info: null },
         docId: newId(), restoreView: null, maxDepth: null, eol: '\n', undo: [], redo: [], selKey: null, // per-document edit history (whole-document snapshots) and the keyboard-selected tree row
         tabs: [null], tab: 0, skipScroll: null, splitSkip: null, renaming: false,
         pvKeep: null, // text typed in the Preview editor; kept as shown (not re-formatted) while it equals the raw text
@@ -772,6 +851,7 @@
         idx: -1, curKey: null, filter: false, handle: null, name: 'Untitled', mtime: 0, dirty: false, embedded: 0, nodes: 0,
         query: null, queryOpen: false, repairInfo: null, fmtText: '', onResult: () => {},
       });
+      this.rawEd.onText = (text) => this.updateRawFoldInfo(text);
       this.rowInfo = new WeakMap();
       this.rowEls = new Map();
       const conv = h('optgroup', { label: 'Export (read-only)' }, Object.entries(JSS.convert.CONVERTERS).map(([k, c]) => h('option', { value: k, text: c.label })));
@@ -813,6 +893,10 @@
       for (const [el, name] of [[this.input, 'raw'], [this.pinput, 'preview'], [this.q('[data-tree]'), 'tree']]) el.addEventListener('scroll', () => this.onScroll(el, name));
       this.q('[data-tree]').addEventListener('keydown', (e) => this.onTreeKey(e));
       this.root.addEventListener('click', (e) => {
+        if (e.target.closest('[data-mobile-tools-toggle]')) { toggleMobileTools(this); return; }
+        if (e.target.closest('[data-mobile-tools-close]')) { closeMobileTools(this); return; }
+        if (e.target.closest('[data-mobile-focus-exit]')) { exitMobileFocus(); return; }
+        if (e.target === this.q('[data-mobile-tools]')) { closeMobileTools(this); return; }
         const b = e.target.closest('[data-act]');
         if (!b) return;
         const actions = {
@@ -826,9 +910,11 @@
           transform: () => showMenu(b, transformDefs(this), ''),
           wrap: () => toggleWrap(),
           outline: () => toggleOutline(),
+          'focus-editor': () => enterMobileFocus(this),
           max: () => setMax(maxSide === this.side ? null : this.side),
           'close-pane': () => closePane(this.side),
           fold: () => this.toggleFold(), 'fold-collapse': () => this.foldAll(true), 'fold-expand': () => this.foldAll(false),
+          'raw-fold': () => this.toggleRawFold(), 'raw-fold-collapse': () => this.rawFoldAll(true), 'raw-fold-expand': () => this.rawFoldAll(false),
           newtab: () => this.newTab(), recent: () => this.showRecent(b),
           prev: () => this.goToMatch(this.idx - 1), next: () => this.goToMatch(this.idx + 1),
           'expand-all': () => this.act_expand(),
@@ -849,6 +935,20 @@
         this.drawFold();
       });
       this.q('[data-fold-level]').addEventListener('change', (e) => { if (e.target.value) this.foldAll(true, Number(e.target.value)); });
+      this.q('[data-raw-fold-view]').addEventListener('click', (e) => {
+        const b = e.target.closest('[data-fold]');
+        if (!b) return;
+        const line = Number(b.dataset.fold);
+        if (this.rawFold.folded.has(line)) this.rawFold.folded.delete(line); else this.rawFold.folded.add(line);
+        this.renderRawFold();
+      });
+      this.q('[data-fold-gutter]').addEventListener('click', (e) => {
+        const b = e.target.closest('[data-raw-fold-line]');
+        if (!b) return;
+        this.rawFold.folded.add(Number(b.dataset.rawFoldLine));
+        this.renderRawFold();
+      });
+      this.q('[data-raw-fold-level]').addEventListener('change', (e) => { if (e.target.value) this.rawFoldAll(true, Number(e.target.value)); });
       this.q('[data-search]').addEventListener('input', () => this.runSearchDebounced());
       this.q('[data-search]').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); if (this.term) this.goToMatch(this.idx + (e.shiftKey ? -1 : 1)); } });
       this.q('[data-filter]').addEventListener('change', (e) => { this.filter = e.target.checked; this.render(); });
@@ -891,7 +991,7 @@
       this.maxDepth = res.ok && this.nodes < 500000 ? depthOf(res.node) : null;
       this.embedded = res.ok && text.length < 3000000 ? JSS.loader.findEmbedded(res.node, 200).length : 0;
       if (!opts.keepView) this.resetView(); else if (this.term) this.runSearch(true);
-      $('stLeft').textContent = res.ok ? `${this.label()}: ${res.label} · parsed in ${res.ms} ms` : `${this.label()}: parse error`;
+      updateStatusNow();
       this.render();
       this.onResult();
       this.applyRestoreView();
@@ -1168,10 +1268,64 @@
       if (treeShown) { if (this.queryOpen) this.renderQuery(); else this.renderTree(); } else if (this.view === 'preview') this.renderPreview();
       this.renderOutline();
       this.q('[data-act="outline"]').setAttribute('aria-pressed', String(prefs.outline));
-      if (this.view === 'raw' || split) this.rawEd.sync();
+      if (this.view === 'raw' || split) { this.renderRawFold(); this.rawEd.sync(); }
+      syncMobileTools(this);
     }
 
     refreshPreview() { if (this.view === 'preview') this.renderPreview(); }
+
+    // ---------------------------------------------------------------- Raw folding
+    updateRawFoldInfo(text) {
+      if (text !== this.rawFold.text) {
+        this.rawFold.text = text;
+        this.rawFold.info = JSS.folding.foldRanges(text);
+        this.rawFold.folded.clear();
+      }
+      this.renderRawFold();
+    }
+    renderRawFold() {
+      const collapsed = this.rawFold.folded.size > 0;
+      this.q('[data-editor="raw"]').hidden = collapsed;
+      this.q('[data-raw-fold-view]').hidden = !collapsed;
+      this.q('[data-act="raw-fold"]').setAttribute('aria-pressed', String(this.rawFold.enabled));
+      this.q('[data-act="find-raw"]').disabled = collapsed;
+      this.rawEd.setFoldRanges(this.rawFold.info ? this.rawFold.info.ranges : new Map(), this.rawFold.enabled && !collapsed);
+      if (collapsed) this.drawRawFold();
+    }
+    drawRawFold() {
+      const view = this.q('[data-raw-fold-view]');
+      const keep = view.scrollTop;
+      const { info, folded } = this.rawFold;
+      const rows = JSS.folding.visibleRows(info.lines.length, folded, info.ranges);
+      const CAP = 20000;
+      const frag = document.createDocumentFragment();
+      for (const r of rows.slice(0, CAP)) {
+        const range = info.ranges.get(r.line);
+        const text = h('span', { class: 'fl-t' });
+        text.append(highlightFragment(info.lines[r.line], r.folded ? range.depth - 1 : info.lineDepths[r.line]));
+        if (r.folded) text.append(foldSummaryButton(info, r.line, range), highlightFragment(info.lines[r.end].trim(), range.depth));
+        frag.append(h('div', { class: 'fl', role: 'treeitem', 'aria-expanded': range ? String(!r.folded) : null },
+          h('span', { class: 'fl-n', text: String(r.line + 1) }),
+          range ? h('button', { class: 'fold-arrow', type: 'button', 'data-fold': String(r.line), 'aria-label': `${r.folded ? 'Expand' : 'Collapse'} the block starting on line ${r.line + 1}`, title: r.folded ? 'Expand this block' : 'Collapse this block', text: r.folded ? '▸' : '▾' }) : h('span', { class: 'fold-sp' }),
+          text));
+      }
+      if (rows.length > CAP) frag.append(h('div', { class: 'notice', text: `Showing the first ${CAP.toLocaleString()} lines. Collapse blocks to see the rest.` }));
+      view.replaceChildren(frag);
+      view.scrollTop = keep;
+    }
+    toggleRawFold() {
+      this.rawFold.enabled = !this.rawFold.enabled;
+      if (!this.rawFold.enabled) this.rawFold.folded.clear();
+      this.renderRawFold();
+    }
+    rawFoldAll(collapse, level) {
+      if (this.input.value !== this.rawFold.text) this.updateRawFoldInfo(this.input.value);
+      const ranges = this.rawFold.info && this.rawFold.info.ranges;
+      if (!ranges || !ranges.size) return toast('Nothing to fold: this text has no multi-line blocks.', 'error');
+      this.rawFold.enabled = true;
+      this.rawFold.folded = level ? JSS.folding.collapseToLevel(ranges, level) : collapse ? new Set(ranges.keys()) : new Set();
+      this.renderRawFold();
+    }
 
     // ---------------------------------------------------------------- fold view (collapse any block of the formatted preview; read-only)
     /** Shows the foldable view instead of the editable text when Fold is on (and the document is valid). */
@@ -1196,9 +1350,9 @@
       for (const r of rows.slice(0, CAP)) {
         const range = info.ranges.get(r.line);
         const text = h('span', { class: 'fl-t' });
-        text.append(highlightFragment(info.lines[r.line]));
+        text.append(highlightFragment(info.lines[r.line], r.folded ? range.depth - 1 : info.lineDepths[r.line]));
         if (r.folded) {
-          text.append(h('button', { class: 'fold-ellipsis', type: 'button', 'data-fold': String(r.line), title: `${plural(range.count + 1, 'line')} hidden: click to expand`, text: `… ${plural(range.count, 'line')}` }), highlightFragment(info.lines[r.end].trim()));
+          text.append(foldSummaryButton(info, r.line, range), highlightFragment(info.lines[r.end].trim(), range.depth));
         }
         frag.append(h('div', { class: 'fl', role: 'treeitem', 'aria-expanded': range ? String(!r.folded) : null },
           h('span', { class: 'fl-n', text: String(r.line + 1) }),
@@ -1813,6 +1967,7 @@
   }
 
   function setActive(p) {
+    if (mobileFocus && mobileFocus.pane !== p) exitMobileFocus();
     if (activePane === p) return;
     activePane = p;
     Object.values(panes).forEach((x) => x.root.classList.toggle('active', x === p));
@@ -1936,6 +2091,7 @@
     p.snapshot();
     const docs = p.tabs.filter((d) => d && d.text.trim()).length;
     if (docs && !confirm(`Close pane ${p.label()}? Its ${plural(docs, 'document')} will be closed.`)) return;
+    if (mobileFocus && mobileFocus.pane === p) exitMobileFocus(false);
     for (const d of p.tabs) if (d && d.handle) handleStore.remove(d.id); // forget the files these documents were linked to
     const wasActive = activePane === p;
     p.root.remove();
@@ -2354,6 +2510,12 @@
     add.title = count >= MAX_PANES ? `Up to ${MAX_PANES} panes` : `Add another pane (up to ${MAX_PANES}), each with its own documents`;
     renderPaneChips();
   }
+  function chooseLayout(layout) {
+    prefs.layout = layout === 2 ? 2 : 1;
+    prefs.layoutChosen = true;
+    savePrefs();
+    applyLayout();
+  }
   function setMode(mode) {
     prefs.mode = mode;
     savePrefs();
@@ -2367,11 +2529,112 @@
     applyLayout();
     if (mode === 'compare') runCompare();
     if (mode === 'validate') runValidate();
+    if (mobileFocus) syncMobileTools(mobileFocus.pane);
     log('info', 'mode', { mode });
     persistSession();
   }
   $('modeSwitch').addEventListener('click', (e) => { const b = e.target.closest('[data-mode]'); if (b) setMode(b.dataset.mode); });
-  $('layoutSwitch').addEventListener('click', (e) => { const b = e.target.closest('[data-layout]'); if (b) { prefs.layout = Number(b.dataset.layout); savePrefs(); applyLayout(); } });
+  $('layoutSwitch').addEventListener('click', (e) => { const b = e.target.closest('[data-layout]'); if (b) chooseLayout(Number(b.dataset.layout)); });
+  $('btnMore').addEventListener('click', () => {
+    const open = $('topbar').dataset.optionsOpen !== 'true';
+    $('topbar').dataset.optionsOpen = String(open);
+    $('btnMore').setAttribute('aria-expanded', String(open));
+    $('btnMore').textContent = open ? 'Close' : 'Options';
+  });
+
+  function mobileViewport() { return matchMedia('(max-width: 600px)').matches; }
+  function enterMobileFocus(p) {
+    if (!mobileViewport() || mobileFocus) return;
+    const sheet = p.q('[data-mobile-tools]');
+    const content = p.q('[data-mobile-tools-content]');
+    const topbar = $('topbar');
+    const more = $('btnMore');
+    const candidates = [
+      { node: topbar },
+      { node: p.q('.pane-head') },
+      { node: p.q('[data-tabs]') },
+      { node: p.q('[data-info]') },
+      ...p.qa('.view .toolbar2').map((node) => ({ node, view: node.closest('.view').dataset.viewRaw !== undefined ? 'raw' : node.closest('.view').dataset.viewPreview !== undefined ? 'preview' : 'tree' })),
+      { node: $('cOptions'), mode: 'compare' },
+      { node: $('cBar'), mode: 'compare' },
+      { node: $('#valPanel .cmp-options'), mode: 'validate' },
+      { node: $('#valPanel .toolbar2'), mode: 'validate' },
+      { node: $('statusbar') },
+    ].filter((item) => item.node);
+    const items = [];
+    for (const item of candidates) {
+      const node = item.node;
+      items.push({ ...item, parent: node.parentNode, next: node.nextSibling, hidden: node.hidden });
+      content.append(node);
+    }
+    mobileFocus = {
+      pane: p,
+      items,
+      optionsOpen: topbar.dataset.optionsOpen,
+      moreExpanded: more.getAttribute('aria-expanded'),
+      moreText: more.textContent,
+    };
+    p.root.classList.add('mobile-focus');
+    document.body.classList.add('mobile-focus');
+    topbar.dataset.optionsOpen = 'true';
+    more.setAttribute('aria-expanded', 'true');
+    more.textContent = 'Options';
+    p.q('[data-mobile-tools-toggle]').hidden = false;
+    syncMobileTools(p);
+  }
+  function syncMobileTools(p) {
+    if (!mobileFocus || mobileFocus.pane !== p) return;
+    for (const item of mobileFocus.items) {
+      if (item.view) {
+        item.node.hidden = p.view === 'split' ? item.view !== 'raw' && item.view !== 'tree' : item.view !== p.view;
+      } else if (item.mode) item.node.hidden = item.mode !== prefs.mode;
+      else item.node.hidden = item.hidden;
+    }
+  }
+  function toggleMobileTools(p) {
+    if (!mobileFocus || mobileFocus.pane !== p) return;
+    const sheet = p.q('[data-mobile-tools]');
+    sheet.hidden = !sheet.hidden;
+    sheet.setAttribute('aria-hidden', String(sheet.hidden));
+    p.q('[data-mobile-tools-toggle]').setAttribute('aria-expanded', String(!sheet.hidden));
+    if (!sheet.hidden) p.q('[data-mobile-tools-close]').focus();
+  }
+  function closeMobileTools(p) {
+    if (!mobileFocus || mobileFocus.pane !== p) return;
+    const sheet = p.q('[data-mobile-tools]');
+    sheet.hidden = true;
+    sheet.setAttribute('aria-hidden', 'true');
+    p.q('[data-mobile-tools-toggle]').setAttribute('aria-expanded', 'false');
+    p.q('[data-mobile-tools-toggle]').focus();
+  }
+  function exitMobileFocus(restoreFocus = true) {
+    if (!mobileFocus) return;
+    const state = mobileFocus;
+    const p = state.pane;
+    const sheet = p.q('[data-mobile-tools]');
+    sheet.hidden = true;
+    sheet.setAttribute('aria-hidden', 'true');
+    for (const item of [...state.items].reverse()) {
+      const before = item.next && item.next.parentNode === item.parent ? item.next : null;
+      item.parent.insertBefore(item.node, before);
+      item.node.hidden = item.hidden;
+    }
+    $('topbar').dataset.optionsOpen = state.optionsOpen;
+    $('btnMore').setAttribute('aria-expanded', state.moreExpanded);
+    $('btnMore').textContent = state.moreText;
+    p.root.classList.remove('mobile-focus');
+    p.q('[data-mobile-tools-toggle]').hidden = true;
+    p.q('[data-mobile-tools-toggle]').setAttribute('aria-expanded', 'false');
+    document.body.classList.remove('mobile-focus');
+    mobileFocus = null;
+    p.rawEd.relayout();
+    p.prevEd.relayout();
+    if (restoreFocus) {
+      const target = p.view === 'preview' ? p.pinput : p.view === 'tree' ? p.q('[data-tree]') : p.input;
+      target.focus({ preventScroll: true });
+    }
+  }
+  window.addEventListener('resize', () => { if (mobileFocus && !mobileViewport()) exitMobileFocus(); });
 
   const THEMES = ['auto', 'light', 'dark'];
   const darkQuery = matchMedia('(prefers-color-scheme: dark)');
@@ -2469,6 +2732,7 @@
   function updateStatusNow() {
     const p = activePane || firstPane();
     const L = p.label();
+    $('stLeft').textContent = !p.input.value.trim() ? '' : p.ok ? `${L}: ${p.res.label} · parsed in ${p.res.ms} ms` : `${L}: parse error`;
     // caret / selection of the editor in use
     let pos = '';
     if (p.view !== 'tree') {
@@ -2546,8 +2810,8 @@
     add(maxSide === p.side ? `${L}: restore size` : `${L}: maximise`, () => setMax(maxSide === p.side ? null : p.side), { hint: 'layout' });
     for (const [m, name] of [['viewer', 'Viewer'], ['compare', 'Compare'], ['validate', 'Validate against schema']]) add(`Mode: ${name}`, () => setMode(m), { hint: 'mode', enabled: prefs.mode !== m });
     const count = orderedPanes().length;
-    add('Layout: one pane (the one you are in)', () => { prefs.layout = 1; savePrefs(); applyLayout(); }, { hint: 'layout', enabled: count > 1 && prefs.layout !== 1 });
-    add(`Layout: all ${count} panes side by side`, () => { prefs.layout = 2; savePrefs(); applyLayout(); }, { hint: 'layout', enabled: count > 1 && prefs.layout !== 2 });
+    add('Layout: one pane (the one you are in)', () => chooseLayout(1), { hint: 'layout', enabled: count > 1 && prefs.layout !== 1 });
+    add(`Layout: all ${count} panes side by side`, () => chooseLayout(2), { hint: 'layout', enabled: count > 1 && prefs.layout !== 2 });
     add('Layout: reset pane sizes', () => { equalWeights(); prefs.stageSplit = 0.42; applyWeights(); applyStage(); savePrefs(); }, { hint: 'layout' });
     add('Add pane', addPane, { hint: 'panes', enabled: count < MAX_PANES });
     add(`Close pane ${p.label()}`, () => closePane(p.side), { hint: 'panes', enabled: count > 1 });
@@ -2640,9 +2904,9 @@
     // dropped on a pane: that pane first; one file: the first empty visible pane; several: one pane each, the rest as extra tabs in the last pane
     const visible = visiblePanes();
     let order;
-    if (targetEl && panes[targetEl.dataset.pane]) { const first = panes[targetEl.dataset.pane]; order = [first, ...visible.filter((p) => p !== first)]; }
+    if (targetEl && panes[targetEl.dataset.pane]) { const first = panes[targetEl.dataset.pane]; order = [first, ...orderedPanes().filter((p) => p !== first)]; }
     else if (loaded.length === 1) order = [visible.find((p) => !p.text.trim()) || visible[0]];
-    else order = visible;
+    else order = orderedPanes();
     loaded.forEach((f, i) => order[Math.min(i, order.length - 1)].setFile(f));
   });
 
@@ -2689,6 +2953,9 @@
       e.preventDefault();
       const p = activePane || firstPane();
       p.setView(VIEWS[(VIEWS.indexOf(p.view) + 1) % VIEWS.length], true);
+    } else if (e.key === 'Escape' && mobileFocus && $('palette').hidden && !openMenu) {
+      if (mobileFocus.pane.q('[data-mobile-tools]').hidden) exitMobileFocus();
+      else closeMobileTools(mobileFocus.pane);
     } else if (e.key === 'Escape' && maxSide && $('palette').hidden && !openMenu) setMax(null);
   });
 
@@ -2717,6 +2984,7 @@
     if (handoffId || src) history.replaceState(null, '', location.pathname);
 
     await Promise.all(orderedPanes().map((p) => p.reload()));
+    updateStatusNow();
 
     if (handoffId && window.chrome && chrome.storage && chrome.storage.session) {
       try {

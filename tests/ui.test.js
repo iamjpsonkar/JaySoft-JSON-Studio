@@ -9,14 +9,14 @@ const { JSDOM } = require('jsdom');
 const ROOT = path.join(__dirname, '..');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function boot({ search = '', session = {}, prefs } = {}) {
+async function boot({ search = '', session = {}, prefs, isMobile = false } = {}) {
   const html = fs.readFileSync(path.join(ROOT, 'studio.html'), 'utf8').replace(/<script[^>]*src=[^>]*><\/script>/g, '');
   const dom = new JSDOM(html, { runScripts: 'outside-only', url: `http://localhost/studio.html${search}`, pretendToBeVisual: true });
   const w = dom.window;
   const errors = [];
   w.console.error = (...a) => errors.push(a.join(' '));
   w.console.warn = () => {};
-  w.matchMedia = () => ({ matches: false, addEventListener() {} });
+  w.matchMedia = (query) => ({ matches: isMobile && query === '(max-width: 600px)', addEventListener() {} });
   w.Element.prototype.scrollIntoView = function () { w.__scrolled = this; };
   Object.assign(w, { TextDecoder, TextEncoder, Blob, Response, DecompressionStream });
   w.__copied = [];
@@ -249,17 +249,71 @@ test('Ctrl/Cmd+S saves the pane you are working in', async () => {
   assert.deepEqual(log, [['x.json', '{"in": "B"}']]);
 });
 
-test('1 pane / 2 panes layout; compare always shows both', async () => {
+test('one pane is the default, explicit layouts persist, and Compare always shows both panes', async () => {
   const t = await boot();
+  assert.equal(t.$('paneRow').dataset.layout, '1');
+  assert.equal(JSON.parse(t.w.localStorage.getItem('jsstudio.prefs.v1')).layoutChosen, false);
+  t.click(t.q('#layoutSwitch [data-layout="2"]'));
   assert.equal(t.$('paneRow').dataset.layout, '2');
+  const saved = JSON.parse(t.w.localStorage.getItem('jsstudio.prefs.v1'));
+  assert.equal(saved.layout, 2);
+  assert.equal(saved.layoutChosen, true);
   t.click(t.q('#layoutSwitch [data-layout="1"]'));
   assert.equal(t.$('paneRow').dataset.layout, '1');
-  assert.equal(JSON.parse(t.w.localStorage.getItem('jsstudio.prefs.v1')).layout, 1);
   t.click(t.q('#modeSwitch [data-mode="compare"]'));
   assert.equal(t.$('paneRow').dataset.layout, '2', 'compare needs both panes');
   assert.equal(t.$('layoutSwitch').hidden, true);
   t.click(t.q('#modeSwitch [data-mode="viewer"]'));
   assert.equal(t.$('paneRow').dataset.layout, '1', 'back to the chosen layout');
+
+  const oldPrefs = await boot({ prefs: { layout: 2 } });
+  assert.equal(oldPrefs.$('paneRow').dataset.layout, '1', 'an old, unmarked two-pane default migrates to one');
+  const chosenPrefs = await boot({ prefs: { layout: 2, layoutChosen: true } });
+  assert.equal(chosenPrefs.$('paneRow').dataset.layout, '2', 'an explicitly chosen layout is restored');
+});
+
+test('mobile header options are toggled and secondary controls are compacted', async () => {
+  const t = await boot();
+  const topbar = t.$('topbar'), button = t.$('btnMore');
+  assert.equal(button.getAttribute('aria-expanded'), 'false');
+  t.click(button);
+  assert.equal(topbar.dataset.optionsOpen, 'true');
+  assert.equal(button.getAttribute('aria-expanded'), 'true');
+  assert.equal(button.textContent, 'Close');
+  t.click(button);
+  assert.equal(topbar.dataset.optionsOpen, 'false');
+  assert.equal(button.getAttribute('aria-expanded'), 'false');
+  const css = fs.readFileSync(path.join(__dirname, '..', 'studio.css'), 'utf8');
+  assert.match(css, /@media \(max-width: 600px\)[\s\S]*?\.topbar:not\(\[data-options-open="true"\]\) #layoutSwitch/);
+});
+
+test('mobile editor focus keeps tools usable and restores editable Raw', async () => {
+  const t = await boot({ isMobile: true });
+  await t.a.type('{\n  "items": [\n    {"id": 1}\n  ]\n}');
+  const topbar = t.$('topbar');
+  t.a.act('focus-editor');
+  assert.ok(t.a.root.classList.contains('mobile-focus'));
+  assert.ok(t.w.document.body.classList.contains('mobile-focus'));
+  assert.equal(topbar.parentElement, t.a.q('[data-mobile-tools-content]'));
+  assert.equal(t.a.q('[data-mobile-tools-toggle]').hidden, false);
+
+  t.click(t.a.q('[data-mobile-tools-toggle]'));
+  assert.equal(t.a.q('[data-mobile-tools]').hidden, false);
+  t.click(t.a.q('[data-act="raw-fold-collapse"]'));
+  assert.equal(t.a.q('[data-raw-fold-view]').hidden, false, 'Raw folding controls work from the Tools sheet');
+  t.click(t.a.q('[data-act="raw-fold-expand"]'));
+  assert.equal(t.a.q('[data-raw-fold-view]').hidden, true);
+
+  t.a.input.value = '{\n  "items": [\n    {"id": 2}\n  ]\n}';
+  t.a.input.dispatchEvent(new t.w.Event('input', { bubbles: true }));
+  await sleep(380);
+  t.click(t.a.q('[data-mobile-focus-exit]'));
+  assert.equal(t.a.root.classList.contains('mobile-focus'), false);
+  assert.equal(topbar.parentElement, t.w.document.body);
+  assert.equal(t.a.q('[data-mobile-tools-toggle]').hidden, true);
+  assert.equal(t.a.input.value, '{\n  "items": [\n    {"id": 2}\n  ]\n}', 'Raw edits survive exiting focus mode');
+  assert.equal(t.a.input.disabled, false);
+  assert.deepEqual(t.errors, []);
 });
 
 test('tree: counts, copy path, big arrays are paged', async () => {
@@ -569,6 +623,21 @@ test('line numbers in Raw and Preview, and colours in Raw', async () => {
   assert.equal(gutter.textContent, '1', 'numbers follow the text');
   t.a.view('preview');
   assert.equal(t.a.q('[data-editor="preview"] .ed-gutter').textContent, '1\n2\n3', 'preview has its own numbers (formatted output)');
+});
+
+test('text highlighting colours bracket depth without guides and leaves quoted brackets inside strings', async () => {
+  const t = await boot();
+  const text = '{\n  "outer": {\n    "inner": [1]\n  },\n  "quoted": "{not a block}"\n}';
+  await t.a.type(text);
+  const hl = t.a.q('[data-editor="raw"] .ed-hl');
+  assert.equal(hl.textContent, text);
+  assert.ok(hl.querySelector('.bracket-depth-1'), 'outer brackets use the first depth colour');
+  assert.ok(hl.querySelector('.bracket-depth-2'), 'nested brackets use a distinct depth colour');
+  assert.ok(hl.querySelector('.bracket-depth-3'), 'third-level brackets use a distinct depth colour');
+  assert.equal(hl.querySelector('.indent-guide'), null, 'leading indentation has no guide lines');
+  const quoted = [...hl.querySelectorAll('.p-str')].find((span) => span.textContent === '"{not a block}"');
+  assert.ok(quoted);
+  assert.equal(quoted.querySelector('[class^="bracket-depth-"]'), null, 'brackets inside strings are not recoloured');
 });
 
 test('line numbers in the tree: every row is numbered by a gutter rule, rows are indented past it', async () => {
@@ -1477,6 +1546,13 @@ test('status bar: caret, selection, selected tree path, document stats', async (
   t.b.input.dispatchEvent(new t.w.Event('keyup', { bubbles: true }));
   await sleep(120);
   assert.equal(st('stDoc'), 'parse error');
+  assert.equal(st('stLeft'), 'B: parse error');
+  t.a.input.dispatchEvent(new t.w.Event('focusin', { bubbles: true }));
+  await sleep(120);
+  assert.match(st('stLeft'), /^A: JSON · parsed in \d+ ms$/);
+  t.$('layoutSwitch').querySelector('[data-layout="1"]').click();
+  await sleep(120);
+  assert.match(st('stLeft'), /^A: JSON · parsed in \d+ ms$/, 'one-pane layout keeps the visible pane status');
   assert.deepEqual(t.errors, []);
 });
 
@@ -1986,6 +2062,42 @@ test('with several panes: synced scrolling reaches all of them, any pane can be 
 });
 
 // ====================================================================== Fold view: collapse any block of the formatted preview
+test('Raw mode exposes global folding controls and opens the inline fold view directly', async () => {
+  const t = await boot();
+  await t.a.type('{\n  "items": [\n    {"id": 1},\n    {"id": 2}\n  ]\n}');
+  await t.b.type('{\n  "other": {\n    "value": true\n  }\n}');
+
+  assert.equal(t.a.q('[data-act="raw-fold-collapse"]').hidden, false);
+  assert.equal(t.a.q('[data-act="raw-fold-expand"]').hidden, false);
+  assert.equal(t.a.q('[data-act="raw-fold"]').getAttribute('aria-pressed'), 'true');
+  assert.equal(t.a.q('[data-raw-fold-view]').hidden, true);
+  assert.ok(t.a.qa('[data-fold-gutter] [data-raw-fold-line]').length, 'Raw starts editable with fold arrows in its gutter');
+  assert.ok(t.b.qa('[data-fold-gutter] [data-raw-fold-line]').length, 'each pane gets its own fold controls');
+  assert.equal(t.a.input.disabled, false);
+  for (const mode of ['compare', 'validate', 'viewer']) {
+    t.click(`[data-mode="${mode}"]`);
+    assert.ok(t.a.qa('[data-fold-gutter] [data-raw-fold-line]').length, `fold arrows remain available in ${mode}`);
+  }
+  await t.a.type('{\n  "items": [\n    {"id": 10},\n    {"id": 2}\n  ]\n}');
+  assert.match(t.a.input.value, /"id": 10/, 'editing remains available while all blocks are expanded');
+
+  t.a.act('raw-fold-collapse');
+  assert.equal(t.a.q('[data-raw-fold-view]').hidden, false);
+  assert.equal(t.a.q('[data-editor="raw"]').hidden, true);
+  assert.match(t.a.q('[data-raw-fold-view] .fold-summary').textContent, /"items"/, 'folded Raw previews the first key inline');
+
+  t.a.act('raw-fold-expand');
+  assert.equal(t.a.q('[data-raw-fold-view]').hidden, true);
+  assert.equal(t.a.q('[data-editor="raw"]').hidden, false, 'Expand all returns to the editable editor');
+  assert.ok(t.a.qa('[data-fold-gutter] [data-raw-fold-line]').length, 'fold arrows remain available when expanded');
+
+  t.click(t.a.q('[data-fold-gutter] [data-raw-fold-line]'));
+  const arrow = t.a.q('[data-raw-fold-view] [data-fold]');
+  t.click(arrow);
+  assert.equal(t.a.q('[data-raw-fold-view]').hidden, true, 'expanding the last block returns to editable Raw');
+  assert.equal(t.a.input.disabled, false);
+});
+
 const foldRows = (p) => p.qa('[data-fold-view] .fl').map((r) => `${r.querySelector('.fl-n').textContent}|${r.querySelector('.fl-t').textContent}`);
 const foldDoc = JSON.stringify({ a: { b: [1, 2], c: { d: 1 } }, e: [3] });
 
@@ -2008,12 +2120,12 @@ test('Fold view: arrows beside every multi-line block; collapsing hides the bloc
   assert.ok(t.a.qa('[data-fold-view] .p-key').length >= 4, 'still coloured');
   // collapse "b" (line 3)
   t.click(arrows[2]);
-  assert.deepEqual(foldRows(t.a).slice(0, 4), ['1|{', '2|  "a": {', '3|    "b": [… 2 lines],', '7|    "c": {'], 'the block\'s lines are replaced by a summary; numbers keep counting from the source');
+  assert.deepEqual(foldRows(t.a).slice(0, 4), ['1|{', '2|  "a": {', '3|    "b": [1, +1 item],', '7|    "c": {'], 'the folded block previews its first item inline; numbers keep counting from the source');
   assert.equal(t.a.q('[data-fold-view] .fold-arrow[data-fold="2"]').textContent, '▸');
   assert.equal(t.a.q('[data-fold-view] [data-fold="2"][aria-label]').getAttribute('aria-label'), 'Expand the block starting on line 3');
   assert.match(t.a.q('[data-f-note]').textContent, /Fold view, read-only: 1 block collapsed/);
-  // the summary expands it again
-  t.click(t.a.q('[data-fold-view] .fold-ellipsis'));
+  // the inline preview expands the block again
+  t.click(t.a.q('[data-fold-view] .fold-summary'));
   assert.equal(foldRows(t.a).length, 14);
   // nothing about the text changed: Copy and the document are as before
   t.click(t.a.qa('[data-fold-view] .fold-arrow')[1]);
@@ -2028,12 +2140,12 @@ test('Fold view: Collapse all, Expand all and Level N; state is kept while the t
   await t.a.type(foldDoc);
   t.a.view('preview'); t.a.act('fold');
   t.a.act('fold-collapse');
-  assert.deepEqual(foldRows(t.a), ['1|{… 12 lines}'], 'everything collapsed into the root block');
+  assert.deepEqual(foldRows(t.a), ['1|{"a": { "b": [ 1, 2 ], "c": { "d": 1 } }, +1 key}'], 'everything folded into the root block with an inline content peek');
   t.a.act('fold-expand');
   assert.equal(foldRows(t.a).length, 14);
   const level = (n) => { const sel = t.a.q('[data-fold-level]'); sel.value = String(n); sel.dispatchEvent(new t.w.Event('change')); };
   level(2);
-  assert.deepEqual(foldRows(t.a), ['1|{', '2|  "a": {… 7 lines},', '11|  "e": [… 1 line]', '14|}'], 'level 2: the top level stays open, what is inside is collapsed');
+  assert.deepEqual(foldRows(t.a), ['1|{', '2|  "a": {"b": [ 1, 2 ], +1 key},', '11|  "e": [3]', '14|}'], 'level 2: the top level stays open, what is inside is collapsed inline');
   level(3);
   assert.deepEqual(foldRows(t.a).map((r) => r.split('|')[0]), ['1', '2', '3', '7', '10', '11', '12', '13', '14'], 'level 3: only the two innermost blocks are collapsed');
   // leaving and re-entering keeps the folds; other text starts open again
@@ -2101,7 +2213,7 @@ test('Fold view: palette commands; large documents are capped with a note', asyn
   assert.equal(t.a.activeBtn(), 'preview');
   assert.equal(t.a.q('[data-fold-view]').hidden, false);
   assert.deepEqual(run('fold view: collapse'), ['A: fold view: collapse all blocks']);
-  assert.deepEqual(foldRows(t.a), ['1|{… 12 lines}']);
+  assert.deepEqual(foldRows(t.a), ['1|{"a": { "b": [ 1, 2 ], "c": { "d": 1 } }, +1 key}']);
   assert.deepEqual(run('fold view: expand'), ['A: fold view: expand all blocks']);
   assert.equal(foldRows(t.a).length, 14);
   assert.deepEqual(run('fold view off'), ['A: fold view off (edit the preview)']);

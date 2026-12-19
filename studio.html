@@ -8,7 +8,7 @@
   <link rel="stylesheet" href="studio.css">
 </head>
 <body>
-  <header class="topbar">
+  <header class="topbar" id="topbar" data-options-open="false">
     <div class="brand"><img src="icons/icon32.png" alt="" width="22" height="22"><span>JSON Studio</span></div>
     <div class="segmented" id="modeSwitch" role="group" aria-label="Mode">
       <button data-mode="viewer" title="Work with one or two documents">Viewer</button>
@@ -22,6 +22,7 @@
     <div class="segmented small" id="paneChips" role="group" aria-label="Go to pane" hidden></div>
     <button class="btn" id="btnAddPane" title="Add another pane (up to 4), each with its own documents">+ Pane</button>
     <button class="btn" id="btnSync" aria-pressed="false" title="Scroll all panes together">Sync scroll: off</button>
+    <button class="btn" id="btnMore" aria-expanded="false" aria-controls="layoutSwitch paneChips btnAddPane btnSync btnPalette btnTheme" title="Show secondary header controls">Options</button>
     <div class="spacer"></div>
     <span class="status" id="status" role="status" aria-live="polite"></span>
     <a class="btn" id="linkExt" href="https://github.com/iamjpsonkar/JaySoft-JSON-Studio#install" target="_blank" rel="noopener" hidden title="This page is the web version. The Chrome extension also opens JSON from the pages you browse.">Get the extension</a>
@@ -31,7 +32,7 @@
 
   <main id="stage" data-mode="viewer">
     <!-- the two document panes are created from #paneTpl -->
-    <div id="paneRow" data-layout="2"></div>
+    <div id="paneRow" data-layout="1"></div>
 
     <div class="hsplit" id="stageSplit" role="separator" aria-orientation="horizontal" tabindex="0" title="Drag to resize; double-click to reset" hidden></div>
 
@@ -99,6 +100,7 @@
           <button data-view="split" title="Raw text and tree side by side">Split</button>
         </div>
         <div class="spacer"></div>
+        <button class="tb mobile-focus-action" data-act="focus-editor" title="Focus this editor full screen" aria-label="Focus this editor full screen">⛶</button>
         <button class="tb" data-act="max" title="Maximise this pane (Esc to restore)" aria-pressed="false">⤢</button>
         <button class="tb" data-act="close-pane" title="Close this pane and its documents" aria-label="Close this pane">✕</button>
         <button class="tb" data-act="open" title="Open a file">Open</button>
@@ -118,11 +120,17 @@
             <button class="tb" data-act="copy-raw" title="Copy the raw text">Copy</button>
             <button class="tb" data-act="wrap" aria-pressed="true" title="Word wrap (applies to Raw and Preview)">Wrap</button>
             <button class="tb" data-act="find-raw" title="Find and replace (Ctrl/Cmd+F)">Find</button>
+            <button class="tb" data-act="raw-fold" aria-pressed="true" title="Show or hide fold arrows in Raw">Fold</button>
+            <button class="tb" data-act="raw-fold-collapse" title="Collapse every block">Collapse all</button>
+            <button class="tb" data-act="raw-fold-expand" title="Expand every block">Expand all</button>
+            <select class="field" data-raw-fold-level title="Keep this many levels open" aria-label="Raw fold level"><option value="">Level…</option><option value="1">Level 1</option><option value="2">Level 2</option><option value="3">Level 3</option><option value="4">Level 4</option></select>
             <div class="spacer"></div>
             <span class="meta" data-meta-raw></span>
           </div>
+          <div class="fold-view" data-raw-fold-view hidden tabindex="0" role="tree" aria-label="Raw text with collapsible blocks (read-only)"></div>
           <div class="editor" data-editor="raw">
             <pre class="ed-gutter" aria-hidden="true"></pre>
+            <div class="ed-fold-gutter" data-fold-gutter aria-label="Foldable blocks"></div>
             <div class="ed-main">
               <pre class="ed-find" aria-hidden="true"></pre><pre class="ed-brk" aria-hidden="true"></pre>
               <pre class="ed-hl" aria-hidden="true"></pre>
@@ -146,7 +154,7 @@
             <span class="meta" data-f-note></span>
             <button class="tb" data-act="transform" title="Sort, minify, clean up, convert… (changes the document)">Transform ▾</button>
             <button class="tb" data-act="wrap" aria-pressed="true" title="Word wrap (applies to Raw and Preview)">Wrap</button>
-            <button class="tb" data-act="fold" aria-pressed="false" title="Fold view: collapse and expand any block { } [ ]. It is read-only: click Fold again to edit.">Fold</button>
+            <button class="tb" data-act="fold" aria-pressed="false" title="Fold view: collapse blocks inline with a preview of the first key or item. Read-only; click Fold again to edit.">Fold</button>
             <button class="tb" data-act="fold-collapse" hidden title="Collapse every block">Collapse all</button>
             <button class="tb" data-act="fold-expand" hidden title="Expand every block">Expand all</button>
             <select class="field" data-fold-level hidden title="Keep this many levels open" aria-label="Fold level"><option value="">Level…</option><option value="1">Level 1</option><option value="2">Level 2</option><option value="3">Level 3</option><option value="4">Level 4</option></select>
@@ -199,10 +207,22 @@
           </div>
         </div>
       </div>
+      <div class="mobile-tools-sheet" data-mobile-tools hidden aria-hidden="true">
+        <div class="mobile-tools-panel" role="dialog" aria-modal="true" aria-label="Editor tools">
+          <div class="mobile-tools-heading">
+            <strong>Tools</strong>
+            <div class="spacer"></div>
+            <button class="tb" data-mobile-focus-exit>Exit full screen</button>
+            <button class="tb" data-mobile-tools-close aria-label="Close tools">Done</button>
+          </div>
+          <div class="mobile-tools-content" data-mobile-tools-content></div>
+        </div>
+      </div>
+      <button class="mobile-tools-trigger" data-mobile-tools-toggle hidden aria-expanded="false">Tools</button>
     </section>
   </template>
 
-  <footer class="statusbar">
+  <footer class="statusbar" id="statusbar">
     <span id="stLeft">Ready</span>
     <div class="spacer"></div>
     <button class="st-path" id="stPath" title="Path of the selected tree row (click to copy)" hidden></button>

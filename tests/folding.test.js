@@ -11,6 +11,7 @@ test('foldRanges finds multi-line blocks with their end, depth and size', () => 
   assert.equal(lines.length, 14);
   assert.deepEqual([...ranges].map(([s, r]) => [s, r.end, r.depth, r.count]), [[0, 13, 1, 12], [1, 9, 2, 7], [2, 5, 3, 2], [6, 8, 3, 1], [10, 12, 2, 1]]);
   assert.equal(maxDepth, 3);
+  assert.deepEqual(F.foldRanges(doc).lineDepths, [0, 1, 2, 3, 3, 3, 2, 3, 3, 2, 1, 2, 2, 1]);
 });
 
 test('nothing to fold in minified text, empty blocks or scalars; strings never confuse it', () => {
@@ -30,6 +31,26 @@ test('works for Python, JavaScript and tab-indented output; a line opening two b
   assert.equal(F.foldRanges('{\n\t"a": [\n\t\t1\n\t]\n}').ranges.size, 2);
   const two = '[{\n  "a": 1\n}]';
   assert.deepEqual([...F.foldRanges(two).ranges].map(([s, r]) => [s, r.end, r.depth]), [[0, 2, 1]]);
+});
+
+test('blockSummary previews the first direct member and counts nested object keys or array items', () => {
+  const lines = [
+    '{',
+    '  "profile": {',
+    '    "city": "Toronto",',
+    '    "prefs": {"tags": ["ui, json"], "enabled": true}',
+    '  },',
+    '  "projects": [',
+    '    {"id": 1, "name": "Studio"},',
+    '    {"id": 2, "name": "Parser"}',
+    '  ]',
+    '}',
+  ];
+  assert.deepEqual(F.blockSummary(lines, 1, 4), { kind: 'key', count: 2, preview: '"city": "Toronto"' });
+  assert.deepEqual(F.blockSummary(lines, 5, 8), { kind: 'item', count: 2, preview: '{"id": 1, "name": "Studio"}' });
+  assert.equal(F.blockSummary(['{', '  "a": {"b": 1},', '  "c": 2', '}'], 0, 3).count, 2, 'commas inside nested values do not split entries');
+  assert.equal(F.blockSummary(['{', '  "a": "x, }",', '  "b": 2', '}'], 0, 3).preview, '"a": "x, }"', 'quoted commas and delimiters stay inside strings');
+  assert.equal(F.blockSummary(['{', '  "a": "a long value"'], 0, 1), null, 'unclosed blocks do not get a summary');
 });
 
 test('collapseToLevel keeps N levels open; visibleRows hides folded blocks and summarises them on their first line', () => {
